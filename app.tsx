@@ -34,7 +34,9 @@ import { cn } from "@/lib/utils";
 import {
   describeAgent,
   describeContext,
+  type AgentContextUsage,
   type AgentDescription,
+  type AgentExecution,
   type AgentModel,
   type ContextDescription,
 } from "./agent-meta";
@@ -46,6 +48,7 @@ import {
   type TreeSession,
 } from "./tree";
 import { STATUS_LABELS, statusGlyph } from "./row";
+import { StashWrites } from "./stash";
 
 /** Wall clock that ticks often enough for minute-granular ages. */
 function useNow(intervalMs = 30_000): number {
@@ -61,89 +64,145 @@ type Provider = PluginProvidersState["providers"][number];
 
 type Sdk = ReturnType<typeof useSdk>;
 
+/** A read whose result every mount of the list shares. */
+interface Read<R> {
+  version: string;
+  /** Null for a failed or empty read. */
+  value: Promise<R | null>;
+  /** Set once `value` resolves to a value, so a new mount starts with it. */
+  settled?: R;
+}
+
 /**
- * One value per visible thread, keyed by thread id, loaded with `load`.
- * Refetched when the thread's `updatedAt` or status moves (a turn ending
- * changes both execution options and context); a failed or empty load leaves
- * the thread out. `load` must be stable (module-level).
+ * Values read from bb per key (a thread, or a provider on a machine). The
+ * reads live at module level, so a remounted list shows what earlier mounts
+ * read and rereads only what changed.
  */
-function useThreadValues<R>(
+interface ReadSource<R> {
+  reads: Map<string, Read<R>>;
+  key: (thread: PluginSidebarThread) => string;
+  /** The key is reread when this changes. */
+  version: (thread: PluginSidebarThread) => string;
+  /** Reread each key once per mount too, showing the earlier value meanwhile. */
+  refreshOnMount: boolean;
+  load: (sdk: Sdk, thread: PluginSidebarThread) => Promise<R | null | undefined>;
+}
+
+/**
+ * The source's values for the visible threads, by key. A failed or empty
+ * read leaves the key out until its version changes; a response a newer read
+ * of the key has superseded is dropped. Keys no visible thread has are
+ * forgotten.
+ */
+function useReads<R>(
+  source: ReadSource<R>,
   threads: readonly PluginSidebarThread[],
-  load: (sdk: Sdk, threadId: string) => Promise<R | null | undefined>,
 ): ReadonlyMap<string, R> {
   const sdk = useSdk();
   const [values, setValues] = useState<ReadonlyMap<string, R>>(
-    () => new Map(),
+    () =>
+      new Map(
+        [...source.reads].flatMap(([key, read]) =>
+          read.settled === undefined ? [] : [[key, read.settled] as const],
+        ),
+      ),
   );
-  // The version last requested per thread, so a render never refetches.
-  const requested = useRef(new Map<string, string>());
+  // The read this mount listens to per key, so a render never listens twice.
+  const listening = useRef(new Map<string, Read<R>>());
   useEffect(() => {
+    const live = new Set<string>();
     for (const thread of threads) {
-      const version = `${thread.updatedAt}/${thread.status}`;
-      if (thread.isHidden || requested.current.get(thread.id) === version) {
-        continue;
+      if (thread.isHidden) continue;
+      const key = source.key(thread);
+      live.add(key);
+      const version = source.version(thread);
+      let read = source.reads.get(key);
+      if (
+        read?.version !== version ||
+        (source.refreshOnMount && !listening.current.has(key))
+      ) {
+        const next: Read<R> = {
+          version,
+          value: source.load(sdk, thread).then(
+            (value) => value ?? null,
+            () => null,
+          ),
+        };
+        void next.value.then((value) => {
+          if (value !== null) next.settled = value;
+        });
+        source.reads.set(key, next);
+        read = next;
       }
-      requested.current.set(thread.id, version);
-      load(sdk, thread.id).then(
-        (value) => {
-          if (value != null) {
-            setValues((prev) => new Map(prev).set(thread.id, value));
-          }
-        },
-        () => {},
-      );
+      if (listening.current.get(key) === read) continue;
+      listening.current.set(key, read);
+      const current = read;
+      void current.value.then((value) => {
+        if (value === null || source.reads.get(key) !== current) return;
+        setValues((prev) =>
+          prev.get(key) === value ? prev : new Map(prev).set(key, value),
+        );
+      });
     }
-  }, [sdk, threads, load]);
+    // An empty list is the sidebar still loading, not every thread gone.
+    if (live.size > 0) {
+      for (const key of source.reads.keys()) {
+        if (!live.has(key)) source.reads.delete(key);
+      }
+    }
+  }, [sdk, source, threads]);
   return values;
 }
 
-/** The model, effort and tier the thread's next turn runs with. */
-const loadExecution = (sdk: Sdk, threadId: string) =>
-  sdk.threads.defaultExecutionOptions({ threadId });
+/** A thread's next-turn options and context both move when a turn ends. */
+const threadVersion = (thread: PluginSidebarThread) =>
+  `${thread.updatedAt}/${thread.status}`;
 
-/** The thread's context usage; null before its first reported turn. */
-const loadContext = async (sdk: Sdk, threadId: string) =>
-  (await sdk.threads.context({ threadId })).usage;
+/** The model, effort and tier each thread's next turn runs with. */
+const executions: ReadSource<AgentExecution> = {
+  reads: new Map(),
+  key: (thread) => thread.id,
+  version: threadVersion,
+  refreshOnMount: false,
+  load: (sdk, thread) =>
+    sdk.threads.defaultExecutionOptions({ threadId: thread.id }),
+};
 
-/**
- * Model catalog entries by `catalogKey(thread)/<model>`. Catalogs are
- * host-scoped (Pi's lists the routes configured on that machine), so each
- * provider's catalog is read once per machine its threads run on.
- */
+/** Each thread's context usage; empty before its first reported turn. */
+const contexts: ReadSource<AgentContextUsage> = {
+  reads: new Map(),
+  key: (thread) => thread.id,
+  version: threadVersion,
+  refreshOnMount: false,
+  load: async (sdk, thread) =>
+    (await sdk.threads.context({ threadId: thread.id })).usage,
+};
+
 /** One catalog per provider and machine: `<providerId>@<hostId>`. */
 const catalogKey = (thread: PluginSidebarThread) =>
   `${thread.providerId}@${thread.host?.id ?? ""}`;
 
-function useModelCatalog(
-  threads: readonly PluginSidebarThread[],
-): ReadonlyMap<string, AgentModel> {
-  const sdk = useSdk();
-  const [models, setModels] = useState<ReadonlyMap<string, AgentModel>>(
-    () => new Map(),
-  );
-  const requested = useRef(new Set<string>());
-  useEffect(() => {
-    for (const thread of threads) {
-      const key = catalogKey(thread);
-      if (thread.isHidden || requested.current.has(key)) continue;
-      requested.current.add(key);
-      const providerId = thread.providerId;
-      const scope = thread.host ? { hostId: thread.host.id } : {};
-      sdk.providers.models({ providerId, ...scope }).then(
-        ({ models: entries }) =>
-          setModels((prev) => {
-            const next = new Map(prev);
-            for (const entry of entries) {
-              next.set(`${key}/${entry.model}`, entry);
-            }
-            return next;
-          }),
-        () => {},
-      );
-    }
-  }, [sdk, threads]);
-  return models;
-}
+/**
+ * Model catalog entries by model id, per `catalogKey`. Catalogs are
+ * host-scoped (Pi's lists the routes configured on that machine), so each
+ * provider's catalog is read per machine its threads run on. Nothing about a
+ * thread says its catalog changed, so each mount rereads it.
+ */
+const catalogs: ReadSource<ReadonlyMap<string, AgentModel>> = {
+  reads: new Map(),
+  key: catalogKey,
+  version: () => "",
+  refreshOnMount: true,
+  load: async (sdk, thread) => {
+    const scope = thread.host ? { hostId: thread.host.id } : {};
+    const { models } = await sdk.providers.models({
+      providerId: thread.providerId,
+      ...scope,
+    });
+    return new Map(models.map((entry) => [entry.model, entry]));
+  },
+};
+
 
 /**
  * One glyph for the thread's state, no text (see `statusGlyph` for the
@@ -231,44 +290,43 @@ const UNDO_MS = 6_000;
 
 /**
  * Stash times by session thread id, read once per thread from plugin
- * metadata, plus the writes. Writes apply locally first and roll back if bb
- * rejects them. `loaded` turns true once the first non-empty read settles,
- * so stashed sessions never flash in the list; a failed read counts as no
- * stash. Another browser's changes show after a
- * reload.
+ * metadata, plus the writes. `read` holds the ids whose read has settled; a
+ * failed read counts as no stash. Writes apply locally first and fall back
+ * as `StashWrites` says if bb rejects them. Another browser's changes show
+ * after a reload.
  */
 function useStash(threads: readonly PluginSidebarThread[]) {
   const sdk = useSdk();
   const [stashedAt, setStashedAt] = useState<ReadonlyMap<string, number>>(
     () => new Map(),
   );
-  const [loaded, setLoaded] = useState(false);
+  const [read, setRead] = useState<ReadonlySet<string>>(() => new Set());
   const [undoable, setUndoable] = useState<string | null>(null);
   const requested = useRef(new Set<string>());
+  const writes = useRef(new StashWrites());
   useEffect(() => {
     const ids = threads
       .filter((t) => !t.isHidden && !requested.current.has(t.id))
       .map((t) => t.id);
     for (const id of ids) requested.current.add(id);
-    const batches: string[][] = [];
     for (let i = 0; i < ids.length; i += METADATA_BATCH) {
-      batches.push(ids.slice(i, i + METADATA_BATCH));
+      const threadIds = ids.slice(i, i + METADATA_BATCH);
+      void sdk.threads
+        .experimental_listPluginMetadata({ threadIds })
+        .then(
+          ({ threads: rows }) => {
+            const found = rows.flatMap(({ threadId, metadata }) => {
+              const at = metadata[STASHED_AT];
+              return typeof at === "number" ? [[threadId, at] as const] : [];
+            });
+            if (found.length > 0) {
+              setStashedAt((prev) => new Map([...prev, ...found]));
+            }
+          },
+          () => {},
+        )
+        .then(() => setRead((prev) => new Set([...prev, ...threadIds])));
     }
-    void Promise.allSettled(
-      batches.map(async (threadIds) => {
-        const { threads: rows } =
-          await sdk.threads.experimental_listPluginMetadata({ threadIds });
-        const found = rows.flatMap(({ threadId, metadata }) => {
-          const at = metadata[STASHED_AT];
-          return typeof at === "number" ? [[threadId, at] as const] : [];
-        });
-        if (found.length > 0) {
-          setStashedAt((prev) => new Map([...prev, ...found]));
-        }
-      }),
-    ).then(() => {
-      if (ids.length > 0) setLoaded(true);
-    });
   }, [sdk, threads]);
   useEffect(() => {
     if (undoable === null) return;
@@ -276,27 +334,36 @@ function useStash(threads: readonly PluginSidebarThread[]) {
     return () => clearTimeout(id);
   }, [undoable]);
 
+  const show = (threadId: string, at: number | null) =>
+    setStashedAt((prev) => {
+      const next = new Map(prev);
+      if (at === null) next.delete(threadId);
+      else next.set(threadId, at);
+      return next;
+    });
   const write = (threadId: string, at: number | null) => {
-    const before = stashedAt.get(threadId) ?? null;
-    const apply = (value: number | null) =>
-      setStashedAt((prev) => {
-        const next = new Map(prev);
-        if (value === null) next.delete(threadId);
-        else next.set(threadId, value);
-        return next;
-      });
-    apply(at);
+    const sent = writes.current.begin(
+      threadId,
+      stashedAt.get(threadId) ?? null,
+      at,
+    );
+    show(threadId, at);
+    const settle = (accepted: boolean) =>
+      show(threadId, writes.current.settle(threadId, sent, accepted));
     sdk.threads
       .updatePluginMetadata(
         at === null
           ? { threadId, remove: [STASHED_AT] }
           : { threadId, set: { [STASHED_AT]: at } },
       )
-      .catch(() => apply(before));
+      .then(
+        () => settle(true),
+        () => settle(false),
+      );
   };
   return {
     stashedAt,
-    loaded,
+    read,
     /** The session stashed in the last few seconds, which can be undone. */
     undoable,
     stash: (threadId: string) => {
@@ -468,7 +535,8 @@ interface AgentRowProps {
   expander: { expanded: boolean; onToggle: () => void; count: number } | null;
   depth: 0 | 1;
   isActive: boolean;
-  now: number;
+  /** `agent.activityAt` as shown, e.g. "5m". */
+  age: string;
   /** Set on session rows only; subagents are stashed with their session. */
   stash: {
     stashed: boolean;
@@ -489,7 +557,7 @@ function AgentRow({
   expander,
   depth,
   isActive,
-  now,
+  age,
   stash,
   compact,
   onNavigate,
@@ -628,7 +696,7 @@ function AgentRow({
             dateTime={new Date(agent.activityAt).toISOString()}
             className="ml-2 w-7 shrink-0 text-right text-xs font-normal tabular-nums text-muted-foreground"
           >
-            {formatAge(agent.activityAt, now)}
+            {age}
           </time>
         )}
         {compact ? null : (
@@ -788,29 +856,31 @@ function ThreadList({
     () => new Map(providers.map((p) => [p.id, p])),
     [providers],
   );
-  const executions = useThreadValues(threads, loadExecution);
-  const contexts = useThreadValues(threads, loadContext);
+  const executionOf = useReads(executions, threads);
+  const usageOf = useReads(contexts, threads);
   const contextOf = (thread: PluginSidebarThread) => {
-    const usage = contexts.get(thread.id);
+    const usage = usageOf.get(thread.id);
     return usage ? describeContext(usage) : null;
   };
-  const models = useModelCatalog(threads);
+  const catalogOf = useReads(catalogs, threads);
   const metaOf = (thread: PluginSidebarThread): AgentDescription | null => {
-    const execution = executions.get(thread.id);
+    const execution = executionOf.get(thread.id);
     return execution
       ? describeAgent(
           execution,
-          models.get(`${catalogKey(thread)}/${execution.model}`),
+          catalogOf.get(catalogKey(thread))?.get(execution.model),
         )
       : null;
   };
   const { collapsed, toggle } = useCollapsed();
   const now = useNow();
-  const { stashedAt, loaded, undoable, stash, unstash } = useStash(threads);
-  const tree = useMemo(
-    () => buildTree(threads, projects, now, stashedAt),
-    [threads, projects, now, stashedAt],
-  );
+  const { stashedAt, read, undoable, stash, unstash } = useStash(threads);
+  const tree = useMemo(() => {
+    const unread = new Set(
+      threads.filter((t) => !t.isHidden && !read.has(t.id)).map((t) => t.id),
+    );
+    return buildTree(threads, projects, now, stashedAt, unread);
+  }, [threads, projects, now, stashedAt, read]);
   // A session back in the list with a stash time was released by something
   // that needs the user; clear the stored stash so it stays back. Once per
   // session per mount, so a rejected write is not retried in a loop.
@@ -826,9 +896,11 @@ function ThreadList({
       }
     }
   });
+  // Until the first stash read settles every session is unread, so the list
+  // would show bare project headers.
   if (
     status !== "ready" ||
-    (!loaded && threads.some((thread) => !thread.isHidden))
+    (read.size === 0 && threads.some((thread) => !thread.isHidden))
   ) {
     return (
       <p role="status" className="p-3 text-sm text-muted-foreground">
@@ -861,7 +933,7 @@ function ThreadList({
           }
           depth={0}
           isActive={session.thread.id === activeThreadId}
-          now={now}
+          age={formatAge(session.activityAt, now)}
           compact={compact}
           onNavigate={onNavigate}
           stash={{
@@ -903,7 +975,7 @@ function ThreadList({
                   expander={null}
                   depth={1}
                   isActive={sub.thread.id === activeThreadId}
-                  now={now}
+                  age={formatAge(sub.activityAt, now)}
                   compact={compact}
                   onNavigate={onNavigate}
                   stash={null}

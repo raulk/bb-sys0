@@ -124,15 +124,18 @@ const byThread = newestFirst<TreeAgent<TreeThread>>((item) => item.thread.id);
  * visible parent) carrying their flattened subagents. A session's and a
  * project's activity is the newest activity anywhere beneath it, and both
  * levels sort on it. Sessions in `stashedAt` (session id to stash time) go
- * to the group's `stashed` list unless the stash is released. Projects with
- * no visible thread are left out; so are threads whose project is not in
- * `projects`.
+ * to the group's `stashed` list unless the stash is released. Sessions in
+ * `unread` (session ids whose stash hasn't been read yet) are left out with
+ * their subagents, so a stashed session never shows in the list before its
+ * stash is known. Projects with no session left are left out; so are threads
+ * whose project is not in `projects`.
  */
 export function buildTree<T extends TreeThread, P extends TreeProject>(
   threads: readonly T[],
   projects: readonly P[],
   now: number,
   stashedAt: ReadonlyMap<string, number>,
+  unread: ReadonlySet<string>,
 ): TreeProjectGroup<T, P>[] {
   const visible = new Map(
     threads.filter((t) => !t.isHidden).map((t) => [t.id, t]),
@@ -179,7 +182,7 @@ export function buildTree<T extends TreeThread, P extends TreeProject>(
   const projectById = new Map(projects.map((p) => [p.id, p]));
   for (const session of sessions.values()) {
     const project = projectById.get(session.thread.projectId);
-    if (!project) continue;
+    if (!project || unread.has(session.thread.id)) continue;
     let group = groups.get(project.id);
     if (!group) {
       group = {

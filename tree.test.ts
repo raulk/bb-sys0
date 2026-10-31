@@ -33,6 +33,7 @@ const projects: TreeProject[] = [
 ];
 
 const NO_STASH: ReadonlyMap<string, number> = new Map();
+const NO_UNREAD: ReadonlySet<string> = new Set();
 
 const ids = (tree: ReturnType<typeof buildTree<TreeThread, TreeProject>>) =>
   tree.map((group) => ({
@@ -49,6 +50,7 @@ test("leaves out projects without visible threads", () => {
     projects,
     NOW,
     NO_STASH,
+    NO_UNREAD,
   );
   assert.deepEqual(ids(tree), [{ project: "p1", sessions: [["a", []]] }]);
 });
@@ -66,6 +68,7 @@ test("sorts sessions by the latest activity of themselves and their subagents", 
     projects,
     NOW,
     NO_STASH,
+    NO_UNREAD,
   );
   assert.deepEqual(ids(tree)[0]!.sessions, [
     ["old-root", ["old-root-child"]],
@@ -84,6 +87,7 @@ test("flattens nested subagents one level under their session, newest first", ()
     projects,
     NOW,
     NO_STASH,
+    NO_UNREAD,
   );
   assert.deepEqual(ids(tree)[0]!.sessions, [["root", ["grandchild", "child"]]]);
 });
@@ -97,6 +101,7 @@ test("counts a busy thread as active now", () => {
     projects,
     NOW,
     NO_STASH,
+    NO_UNREAD,
   );
   assert.deepEqual(
     tree[0]!.sessions.map((s) => [s.thread.id, s.activityAt]),
@@ -113,6 +118,7 @@ test("promotes a thread whose parent is absent to a session", () => {
     projects,
     NOW,
     NO_STASH,
+    NO_UNREAD,
   );
   assert.deepEqual(ids(tree)[0]!.sessions, [["orphan", []]]);
 });
@@ -131,6 +137,7 @@ test("names each machine the project's threads run on, and orders projects by ac
     projects,
     NOW,
     NO_STASH,
+    NO_UNREAD,
   );
   assert.deepEqual(
     tree.map((group) => [group.project.id, group.machines]),
@@ -164,6 +171,7 @@ test("moves stashed sessions and their subagents out of the list, last stashed f
       ["early", 100],
       ["late", 200],
     ]),
+    NO_UNREAD,
   );
   assert.deepEqual(ids(tree), [{ project: "p1", sessions: [["kept", []]] }]);
   assert.deepEqual(stashed(tree), [
@@ -186,6 +194,7 @@ test("does not let stashed sessions move a project up, but keeps a project whose
     projects,
     NOW,
     new Map([["b", 1000]]),
+    NO_UNREAD,
   );
   assert.deepEqual(
     tree.map((group) => [
@@ -198,6 +207,26 @@ test("does not let stashed sessions move a project up, but keeps a project whose
       ["p2", 0, 1],
     ],
   );
+});
+
+test("leaves a session and its subagents out until its stash has been read", () => {
+  const tree = buildTree(
+    [
+      thread("known", { latestAttentionAt: 10 }),
+      thread("known-child", { parentThreadId: "known" }),
+      thread("unread", { latestAttentionAt: 900 }),
+      thread("unread-child", { parentThreadId: "unread" }),
+      thread("elsewhere", { projectId: "p2", latestAttentionAt: 900 }),
+    ],
+    projects,
+    NOW,
+    NO_STASH,
+    new Set(["unread", "elsewhere", "known-child"]),
+  );
+  assert.deepEqual(ids(tree), [
+    { project: "p1", sessions: [["known", ["known-child"]]] },
+  ]);
+  assert.equal(tree[0]!.stashed.length, 0);
 });
 
 test("brings a stashed session back when any of its threads starts needing you after the stash", () => {
@@ -217,6 +246,7 @@ test("brings a stashed session back when any of its threads starts needing you a
       projects,
       NOW,
       new Map([["s", 200]]),
+      NO_UNREAD,
     );
     assert.deepEqual(ids(tree)[0]!.sessions, [["s", ["child"]]], name);
     assert.equal(tree[0]!.sessions[0]!.stashedAt, 200, name);
@@ -237,6 +267,7 @@ test("keeps a session stashed through ordinary activity and through needs that p
       ["finished", 200],
       ["old-error", 200],
     ]),
+    NO_UNREAD,
   );
   assert.deepEqual(ids(tree)[0]!.sessions, []);
   assert.equal(tree[0]!.stashed.length, 3);
@@ -249,6 +280,7 @@ test("counts a session inactive only when none of its threads runs, waits on you
       projects,
       NOW,
       NO_STASH,
+      NO_UNREAD,
     )[0]!.sessions[0]!;
   assert.equal(isInactive(session({})), true);
   assert.equal(isInactive(session({ status: "error" })), true);

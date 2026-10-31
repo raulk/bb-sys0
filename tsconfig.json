@@ -30,6 +30,8 @@
     "agent-meta.test.ts",
     "row.ts",
     "row.test.ts",
+    "stash.ts",
+    "stash.test.ts",
     "components",
     "lib"
   ]

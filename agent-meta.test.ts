@@ -1,13 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import {
-  abbreviateEffort,
-  abbreviateModel,
-  describeAgent,
-  describeContext,
-} from "./agent-meta.ts";
+import { describeAgent, describeContext } from "./agent-meta.ts";
 
-test("labels the short model with its effort, and keeps fast mode and route apart", () => {
+test("names the catalog model with its effort, fast mode and route", () => {
   assert.deepEqual(
     describeAgent(
       {
@@ -18,10 +13,10 @@ test("labels the short model with its effort, and keeps fast mode and route apar
       { displayName: "DeepSeek V4.1 Flash", routeProviderId: "baseten" },
     ),
     {
-      label: "DS V4.1 Flash (high)",
+      model: "DeepSeek V4.1 Flash",
+      effort: "high",
       fast: true,
       route: "baseten",
-      title: "Model: DeepSeek V4.1 Flash\nEffort: high\nFast mode\nAPI: baseten",
     },
   );
 });
@@ -36,27 +31,22 @@ test("falls back to an unrouted model id and leaves out the default tier", () =>
       },
       undefined,
     ),
-    {
-      label: "claude-opus-5-5 (med)",
-      fast: false,
-      route: null,
-      title: "Model: claude-opus-5-5\nEffort: medium",
-    },
+    { model: "claude-opus-5-5", effort: "medium", fast: false, route: null },
   );
 });
 
 test("leaves out an empty effort", () => {
-  assert.deepEqual(
+  assert.equal(
     describeAgent(
       { model: "m", reasoningLevel: "", serviceTier: "default" },
       { displayName: "GLM 5.3 Flash" },
-    ).label,
-    "GLM 5.3 Flash",
+    ).effort,
+    null,
   );
 });
 
-test("reads the name and route from a routed id no catalog lists", () => {
-  const { label, route } = describeAgent(
+test("reads the route from a routed id no catalog lists, keeping the raw id as its name", () => {
+  const { model, route } = describeAgent(
     {
       model: "openai-codex/gpt-6.1-sol",
       reasoningLevel: "xhigh",
@@ -64,29 +54,9 @@ test("reads the name and route from a routed id no catalog lists", () => {
     },
     undefined,
   );
-  assert.deepEqual([label, route], ["Sol 6.1 (xhigh)", "openai-codex"]);
-});
-
-test("shortens model names by dropping the vendor and putting the name first", () => {
-  const cases: [string, string][] = [
-    ["Opus 5.5", "Opus 5.5"],
-    ["Sonnet 5.5", "Sonnet 5.5"],
-    ["GPT-6-Astra", "Astra 6"],
-    ["GPT-6.1-Sol", "Sol 6.1"],
-    ["GPT-6.1 Terra", "Terra 6.1"],
-    ["DeepSeek V4.1 Flash", "DS V4.1 Flash"],
-    ["GLM 5.3 Flash", "GLM 5.3 Flash"],
-    ["Kimi K2.7 Code", "Kimi K2.7 Code"],
-    ["Gpt-5.5", "Gpt 5.5"],
-  ];
-  for (const [name, short] of cases)
-    assert.equal(abbreviateModel(name), short, name);
-});
-
-test("shortens only medium effort", () => {
   assert.deepEqual(
-    ["low", "medium", "high", "xhigh", "max"].map(abbreviateEffort),
-    ["low", "med", "high", "xhigh", "max"],
+    [model, route],
+    ["openai-codex/gpt-6.1-sol", "openai-codex"],
   );
 });
 
@@ -97,7 +67,12 @@ test("describes context fill as a fraction of the model's window", () => {
       modelContextWindow: 200_000,
       estimated: false,
     }),
-    { fill: 0.7115, title: "Context: 71% (142k of 200k tokens)" },
+    {
+      fill: 0.7115,
+      onRow: true,
+      percent: "71%",
+      tokens: "142k of 200k tokens",
+    },
   );
   assert.deepEqual(
     describeContext({
@@ -105,7 +80,31 @@ test("describes context fill as a fraction of the model's window", () => {
       modelContextWindow: 1_000_000,
       estimated: true,
     }),
-    { fill: 1, title: "Context: about 100% (1.2M of 1M tokens)" },
+    {
+      fill: 1,
+      onRow: true,
+      percent: "about 100%",
+      tokens: "1.2M of 1M tokens",
+    },
+  );
+});
+
+test("keeps context at or under half the window off the row", () => {
+  assert.equal(
+    describeContext({
+      usedTokens: 100_000,
+      modelContextWindow: 200_000,
+      estimated: false,
+    })?.onRow,
+    false,
+  );
+  assert.equal(
+    describeContext({
+      usedTokens: 100_001,
+      modelContextWindow: 200_000,
+      estimated: false,
+    })?.onRow,
+    true,
   );
 });
 

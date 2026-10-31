@@ -1,24 +1,35 @@
-// sys0 — the agent tree, in the thread side panel.
+// sys0 — the agent tree, as bb's sidebar thread list.
 //
-// Prototype of a sidebar replacement: one section per project, sessions
-// sorted by activity, subagents one level down. It lives in a fixed side
-// panel tab so bb's own sidebar stays in place while we iterate.
+// One section per project, sessions sorted by activity, subagents one level
+// down. Picked under Settings → Appearance → Sidebar thread list.
 import { useEffect, useMemo, useRef, useState } from "react";
-import type { MouseEvent } from "react";
+import type { MouseEvent, ReactNode } from "react";
 import {
   definePluginApp,
   experimental_ProviderIcon as ProviderIcon,
   experimental_useProviders,
   experimental_useSidebarThreads,
   experimental_useThreadActions,
+  experimental_ThreadActionsContextMenu as ThreadActionsContextMenu,
+  experimental_THREAD_ACTION_GROUPS as THREAD_ACTION_GROUPS,
   ThreadTitle,
   useBbNavigate,
   useSdk,
+  useSidebarThreadDraft,
+  useSidebarThreadShortcut,
   type PluginProvidersState,
+  type PluginThreadActionsInlineItem,
+  type PluginThreadListProps,
   type PluginSidebarThread,
 } from "@get-bb/plugin-sdk/app";
 import { Pulse, Ring } from "loading-dev";
 import { Icon } from "@/components/ui/icon";
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipProvider,
+  TooltipTrigger,
+} from "@/components/ui/tooltip";
 import { cn } from "@/lib/utils";
 import {
   describeAgent,
@@ -31,10 +42,10 @@ import {
   buildTree,
   formatAge,
   isInactive,
-  RUNNING_STATUSES,
   type TreeAgent,
   type TreeSession,
 } from "./tree";
+import { STATUS_LABELS, statusGlyph } from "./row";
 
 /** Wall clock that ticks often enough for minute-granular ages. */
 function useNow(intervalMs = 30_000): number {
@@ -135,32 +146,39 @@ function useModelCatalog(
 }
 
 /**
- * One glyph for the thread's state, no text: a spinner while it works, a
- * pulse while it waits on the user, a dot for unread or failed work, and a
- * faint dot when idle. The accessible name is bb's own indicator label.
+ * One glyph for the thread's state, no text (see `statusGlyph` for the
+ * order): a pulse while it waits on the user, a spinner while it works, a
+ * red dot for failed work, a pencil for an unsent draft, a dot for unread
+ * work, and a faint dot when idle. The accessible name is bb's own
+ * indicator label, or names the draft.
  */
 function StatusIndicator({ thread }: { thread: PluginSidebarThread }) {
+  const { hasUnsubmittedDraft } = useSidebarThreadDraft(thread.id);
+  const glyph = statusGlyph(thread, hasUnsubmittedDraft);
   return (
     // The spinners draw with role="presentation", so the wrapper carries the name.
     <span
       role="img"
-      aria-label={thread.indicatorLabel ?? thread.runtimeStatus}
+      aria-label={
+        glyph === "draft"
+          ? "Unsent draft"
+          : (thread.indicatorLabel ?? thread.runtimeStatus)
+      }
       className="flex size-4 shrink-0 items-center justify-center"
     >
-      {thread.hasPendingInteraction ||
-      thread.indicator === "waiting-for-input" ? (
+      {glyph === "waiting" ? (
         <Pulse size={14} className="text-amber-500" />
-      ) : RUNNING_STATUSES.has(thread.runtimeStatus) ? (
+      ) : glyph === "running" ? (
         <Ring size={14} />
+      ) : glyph === "draft" ? (
+        <Icon name="Edit" className="size-3.5 text-muted-foreground" />
       ) : (
         <span
           className={cn(
             "size-1.5 rounded-full",
-            thread.status === "error" ||
-              thread.indicator === "unread-error" ||
-              thread.indicator === "queued-failed"
+            glyph === "error"
               ? "bg-destructive"
-              : thread.isUnread
+              : glyph === "unread"
                 ? "bg-primary"
                 : "bg-muted-foreground/30",
           )}
@@ -169,7 +187,6 @@ function StatusIndicator({ thread }: { thread: PluginSidebarThread }) {
     </span>
   );
 }
-
 
 // Collapsed node keys ("project:<id>", "session:<id>") persist per browser,
 // so every thread's panel and every reload shows the same tree.
@@ -321,7 +338,7 @@ function StashButton({
       title={label}
       disabled={!stashed && !canStash}
       onClick={onClick}
-      className="invisible ml-1 flex size-6 shrink-0 items-center justify-center rounded text-muted-foreground hover:bg-background hover:text-foreground focus-visible:visible disabled:pointer-events-none disabled:opacity-40 group-hover:visible"
+      className="flex size-6 shrink-0 items-center justify-center rounded text-muted-foreground hover:bg-background hover:text-foreground disabled:pointer-events-none disabled:opacity-40"
     >
       <Icon
         name={stashed ? "ArrowTurnBackward" : "Layers"}
@@ -351,7 +368,7 @@ function StatusHandle({
       aria-expanded={expanded}
       aria-label={`${expanded ? "Collapse" : "Expand"} subagents of ${thread.displayTitle}`}
       onClick={onToggle}
-      className="group/handle relative flex size-4 shrink-0 items-center justify-center rounded text-muted-foreground hover:text-foreground"
+      className="group/handle relative z-10 flex size-4 shrink-0 items-center justify-center rounded text-muted-foreground hover:text-foreground"
     >
       <span className="group-hover/handle:invisible group-focus-visible/handle:invisible">
         <StatusIndicator thread={thread} />
@@ -379,11 +396,10 @@ function ContextPie({ context }: { context: ContextDescription }) {
   return (
     <svg
       role="img"
-      aria-label={context.title}
+      aria-label={`Context ${context.percent}`}
       viewBox="0 0 12 12"
       className="size-3 shrink-0 -rotate-90 text-muted-foreground"
     >
-      <title>{context.title}</title>
       <circle
         cx="6"
         cy="6"
@@ -405,6 +421,66 @@ function ContextPie({ context }: { context: ContextDescription }) {
   );
 }
 
+/** The thread as bb's thread menus and actions address it. */
+const actionTarget = (thread: PluginSidebarThread) => ({
+  ...thread,
+  environment: thread.environment?.id
+    ? { id: thread.environment.id, path: thread.environment.path }
+    : null,
+});
+
+/** Stash or unstash as an entry in bb's thread menu for this row. */
+function stashMenuItem(
+  stash: NonNullable<AgentRowProps["stash"]>,
+): PluginThreadActionsInlineItem {
+  return {
+    key: "sys0-stash",
+    group: THREAD_ACTION_GROUPS.organize,
+    action: {
+      label: stash.stashed ? "Unstash" : "Stash",
+      detail:
+        stash.stashed || stash.canStash
+          ? undefined
+          : "Only inactive sessions can be stashed",
+      icon: stash.stashed ? "ArrowTurnBackward" : "Layers",
+      disabled: !stash.stashed && !stash.canStash,
+      run: stash.onClick,
+    },
+  };
+}
+
+interface AgentRowProps {
+  agent: TreeAgent<PluginSidebarThread>;
+  /** Undefined while the roster loads or for an unregistered provider id. */
+  provider: Provider | undefined;
+  /** Model, effort, fast mode, provider API, for the tooltip; null until options load. */
+  meta: AgentDescription | null;
+  /**
+   * For the tooltip, and drawn on the row past half the window. Null until
+   * usage loads, or when the provider reports no window.
+   */
+  context: ContextDescription | null;
+  /**
+   * Set on a session with subagents. Wide: the status glyph doubles as the
+   * expand handle on hover. Compact (touch): a trailing count-and-chevron
+   * button, since nothing hovers.
+   */
+  expander: { expanded: boolean; onToggle: () => void; count: number } | null;
+  depth: 0 | 1;
+  isActive: boolean;
+  now: number;
+  /** Set on session rows only; subagents are stashed with their session. */
+  stash: {
+    stashed: boolean;
+    canStash: boolean;
+    onClick: () => void;
+  } | null;
+  /** bb's compact (mobile) layout: taller rows, actions only in the long-press menu. */
+  compact: boolean;
+  /** Closes the mobile drawer; called after the row opens its thread. */
+  onNavigate: () => void;
+}
+
 function AgentRow({
   agent,
   provider,
@@ -415,28 +491,23 @@ function AgentRow({
   isActive,
   now,
   stash,
-}: {
-  agent: TreeAgent<PluginSidebarThread>;
-  /** Undefined while the roster loads or for an unregistered provider id. */
-  provider: Provider | undefined;
-  /** Model, effort, fast mode, provider API; null until options load. */
-  meta: AgentDescription | null;
-  /** Null until usage loads, or when the provider reports no window. */
-  context: ContextDescription | null;
-  /** Set on a session with subagents: its status glyph becomes the expand handle. */
-  expander: { expanded: boolean; onToggle: () => void } | null;
-  depth: 0 | 1;
-  isActive: boolean;
-  now: number;
-  /** Set on session rows only; subagents are stashed with their session. */
-  stash: {
-    stashed: boolean;
-    canStash: boolean;
-    onClick: () => void;
-  } | null;
-}) {
+  compact,
+  onNavigate,
+}: AgentRowProps) {
   const { thread } = agent;
   const navigate = useBbNavigate();
+  const shortcut = useSidebarThreadShortcut(thread.id);
+  // The card anchors on the link, which ends before the time; it is pushed
+  // past the row's right edge, measured as it opens.
+  const rowRef = useRef<HTMLDivElement>(null);
+  const linkRef = useRef<HTMLAnchorElement>(null);
+  const [cardOffset, setCardOffset] = useState(CARD_GAP);
+  const placeCard = (open: boolean) => {
+    if (!open) return;
+    const row = rowRef.current!.getBoundingClientRect();
+    const link = linkRef.current!.getBoundingClientRect();
+    setCardOffset(row.right - link.right + CARD_GAP);
+  };
   // Plain clicks navigate in place; modified clicks keep the anchor's
   // browser behavior (new tab, copy link).
   const onClick = (event: MouseEvent<HTMLAnchorElement>) => {
@@ -451,86 +522,242 @@ function AgentRow({
     }
     event.preventDefault();
     navigate.toThread(thread.id);
+    onNavigate();
   };
   return (
-    <div
-      className={cn(
-        "group flex items-center rounded-md pr-1 text-sm text-foreground hover:bg-accent",
-        // A subagent's status glyph sits under its session's provider icon:
-        // the session's pl-2 + size-4 glyph + the link's pl-2 = 32px = pl-8.
-        depth === 0 ? "pl-2" : "pl-8",
-        isActive && "bg-accent font-medium",
-        thread.isUnread && "font-medium",
-      )}
+    <ThreadActionsContextMenu
+      thread={actionTarget(thread)}
+      inline={stash ? [stashMenuItem(stash)] : undefined}
     >
-      {expander ? (
-        <StatusHandle thread={thread} {...expander} />
-      ) : (
-        <StatusIndicator thread={thread} />
-      )}
-      <a
-        href={thread.href}
-        onClick={onClick}
-        aria-current={isActive ? "page" : undefined}
-        aria-label={thread.displayTitle}
-        className="flex h-7 min-w-0 flex-1 items-center gap-2 pl-2"
+      <div
+        ref={rowRef}
+        className={cn(
+          // A named group: bb's sidebar container is itself a `.group`, so
+          // plain group-hover would light every row at once.
+          "group/row relative flex items-center rounded-md pr-1 text-sm text-foreground hover:bg-accent",
+          // A subagent's status glyph sits under its session's provider icon:
+          // the session's pl-1 + size-4 glyph + the link's pl-1 = 24px = pl-6.
+          depth === 0 ? "pl-1" : "pl-6",
+          isActive && "bg-accent font-medium",
+          thread.isUnread && "font-medium",
+          // Long-press opens the menu; keep the browser's own callout and
+          // text selection out of the way.
+          compact &&
+            "select-none [-webkit-touch-callout:none] [-webkit-tap-highlight-color:transparent]",
+        )}
       >
-        <ProviderIcon
-          providerKind="agent"
-          provider={provider ?? { id: thread.providerId }}
-          fallback="Bot"
-          className="size-4 shrink-0 text-muted-foreground"
-          aria-label={provider?.displayName ?? thread.providerId}
-        />
-        <span className="min-w-0 flex-1 truncate">
-          <ThreadTitle threadId={thread.id} />
-        </span>
-        {meta ? (
-          <span
-            title={meta.title}
-            className="flex min-w-0 max-w-[45%] items-center gap-1 text-xs font-normal text-muted-foreground"
-          >
-            <span className="truncate">{meta.label}</span>
-            {meta.fast ? (
-              <Icon name="Zap" aria-label="fast" className="size-3 shrink-0" />
-            ) : null}
-            {meta.route ? (
-              <span className="truncate rounded border border-border px-1 text-[10px] leading-4">
-                {meta.route}
+        {expander && !compact ? (
+          <StatusHandle thread={thread} {...expander} />
+        ) : (
+          <StatusIndicator thread={thread} />
+        )}
+        <Tooltip onOpenChange={placeCard}>
+          <TooltipTrigger asChild>
+            <a
+              ref={linkRef}
+              href={thread.href}
+              onClick={onClick}
+              aria-current={isActive ? "page" : undefined}
+              aria-label={thread.displayTitle}
+              aria-keyshortcuts={shortcut?.ariaKeyshortcuts}
+              // bb's thread shortcuts (numbered jumps, next, previous) find
+              // rows by these attributes.
+              data-sidebar-thread-shortcut-target=""
+              data-sidebar-thread-id={thread.id}
+              className={cn(
+                "flex min-w-0 flex-1 items-center gap-2",
+                // A stretched link: its ::after covers the whole row, so the
+                // time and the row's padding open the thread too, and the
+                // controls drawn over it (z-10) keep their own clicks.
+                "after:absolute after:inset-0 after:rounded-md after:content-['']",
+                // Subagent rows: the glyph's centre sits 20px from the guide
+                // (12px → 32px) and 20px from the icon (32px → 52px), so the
+                // gaps either side of any glyph, dot or spinner, match, while
+                // the glyph stays centred under the session's provider icon.
+                depth === 0 ? "pl-1" : "pl-3",
+                compact ? "h-10" : "h-7",
+              )}
+            >
+              <ProviderIcon
+                providerKind="agent"
+                provider={provider ?? { id: thread.providerId }}
+                fallback="Bot"
+                className="size-4 shrink-0 text-muted-foreground"
+                aria-label={provider?.displayName ?? thread.providerId}
+              />
+              <span className="min-w-0 flex-1 truncate">
+                <ThreadTitle threadId={thread.id} />
               </span>
-            ) : null}
-          </span>
+              {context?.onRow ? <ContextPie context={context} /> : null}
+            </a>
+          </TooltipTrigger>
+          <AgentTooltip
+            thread={thread}
+            provider={provider}
+            meta={meta}
+            context={context}
+            activityAt={agent.activityAt}
+            sideOffset={cardOffset}
+          />
+        </Tooltip>
+        {compact && expander ? (
+          <button
+            type="button"
+            aria-expanded={expander.expanded}
+            aria-label={`${expander.expanded ? "Collapse" : "Expand"} subagents of ${thread.displayTitle}`}
+            onClick={expander.onToggle}
+            className="relative z-10 ml-1 flex h-10 shrink-0 items-center gap-0.5 rounded-md px-1 text-xs text-muted-foreground active:bg-background"
+          >
+            <span className="rounded-full bg-muted px-1.5 leading-4 tabular-nums">
+              {expander.count}
+            </span>
+            <Icon
+              name="ChevronRight"
+              className={cn("size-3.5", expander.expanded && "rotate-90")}
+            />
+          </button>
         ) : null}
-        {context ? <ContextPie context={context} /> : null}
-        <time
-          dateTime={new Date(agent.activityAt).toISOString()}
-          title={new Date(agent.activityAt).toLocaleString()}
-          className="w-7 shrink-0 text-right text-xs font-normal tabular-nums text-muted-foreground"
-        >
-          {formatAge(agent.activityAt, now)}
-        </time>
-      </a>
-      {stash ? <StashButton thread={thread} {...stash} /> : null}
-      <ArchiveButton thread={thread} />
-    </div>
+        {/* Outside the link so the compact expander can sit before it;
+            the link's stretched ::after still makes it open the thread. */}
+        {shortcut ? (
+          <kbd className="ml-2 shrink-0 rounded border border-border px-1 text-[10px] font-normal leading-4 text-muted-foreground">
+            {shortcut.label}
+          </kbd>
+        ) : (
+          <time
+            dateTime={new Date(agent.activityAt).toISOString()}
+            className="ml-2 w-7 shrink-0 text-right text-xs font-normal tabular-nums text-muted-foreground"
+          >
+            {formatAge(agent.activityAt, now)}
+          </time>
+        )}
+        {compact ? null : (
+          // Drawn over the row's right end on hover or keyboard focus, so
+          // the hidden buttons take no width from the title.
+          <span className="invisible absolute inset-y-0 right-1 z-10 flex items-center gap-0.5 rounded-md bg-accent pl-1 group-focus-within/row:visible group-hover/row:visible">
+            {stash ? <StashButton thread={thread} {...stash} /> : null}
+            <ArchiveButton thread={thread} />
+          </span>
+        )}
+      </div>
+    </ThreadActionsContextMenu>
   );
 }
 
+// The gap between the row's right edge and its card.
+const CARD_GAP = 8;
+
+// Absolute time for the tooltip's Active line; the row shows the age.
+const ACTIVITY_FORMAT = new Intl.DateTimeFormat(undefined, {
+  dateStyle: "medium",
+  timeStyle: "short",
+});
+
 /**
- * bb's own Archive action for the thread, shown while the row is hovered or
- * the button has keyboard focus. Running bb's action keeps its behavior: the
+ * The row's hover card: the full title, the status in words, then what the
+ * row leaves out (model, effort, fast mode, provider API, context, last
+ * activity) as a label column beside a value column. Radix mounts it only
+ * while open, so the draft lookup runs for one row at a time. Lines whose
+ * data has not loaded are left out.
+ */
+function AgentTooltip({
+  thread,
+  provider,
+  meta,
+  context,
+  activityAt,
+  sideOffset,
+}: {
+  thread: PluginSidebarThread;
+  provider: Provider | undefined;
+  meta: AgentDescription | null;
+  context: ContextDescription | null;
+  activityAt: number;
+  sideOffset: number;
+}) {
+  return (
+    <TooltipContent
+      side="right"
+      align="start"
+      sideOffset={sideOffset}
+      // A card rather than bb's one-line chip. A ring and shadow, not a
+      // border, edge it. A neighbouring row's card swaps in without the
+      // entrance animation (Radix marks it instant-open), so moving down
+      // the list reads as one card updating.
+      className="w-72 rounded-lg bg-popover p-0 text-popover-foreground shadow-lg ring-1 ring-border data-[state=instant-open]:animate-none"
+    >
+      <div className="flex flex-col gap-1 px-3 pt-2.5 pb-2">
+        <p className="line-clamp-3 text-sm font-medium leading-5 text-balance">
+          {thread.displayTitle}
+        </p>
+        <p className="flex items-center gap-1.5 text-muted-foreground">
+          <StatusIndicator thread={thread} />
+          <StatusLabel thread={thread} />
+        </p>
+      </div>
+      <dl className="grid grid-cols-[auto_minmax(0,1fr)] items-center gap-x-4 gap-y-1.5 border-t border-border px-3 pt-2 pb-2.5">
+        <TooltipLine label="Agent">
+          {provider?.displayName ?? thread.providerId}
+        </TooltipLine>
+        {meta ? (
+          <TooltipLine label="Model">
+            <span className="truncate">{meta.model}</span>
+            {meta.fast ? (
+              <span className="inline-flex shrink-0 items-center gap-0.5 rounded-full bg-muted px-1.5 leading-4">
+                <Icon name="Zap" className="size-3" />
+                Fast
+              </span>
+            ) : null}
+          </TooltipLine>
+        ) : null}
+        {meta?.effort ? (
+          <TooltipLine label="Effort">{meta.effort}</TooltipLine>
+        ) : null}
+        {meta?.route ? (
+          <TooltipLine label="API">{meta.route}</TooltipLine>
+        ) : null}
+        {context ? (
+          <TooltipLine label="Context">
+            <ContextPie context={context} />
+            <span className="tabular-nums">{context.percent}</span>
+            <span className="truncate text-muted-foreground tabular-nums">
+              {context.tokens}
+            </span>
+          </TooltipLine>
+        ) : null}
+        <TooltipLine label="Active">
+          <span className="tabular-nums">
+            {ACTIVITY_FORMAT.format(activityAt)}
+          </span>
+        </TooltipLine>
+      </dl>
+    </TooltipContent>
+  );
+}
+
+function TooltipLine({ label, children }: { label: string; children: ReactNode }) {
+  return (
+    <>
+      <dt className="text-muted-foreground">{label}</dt>
+      <dd className="flex min-w-0 items-center gap-1.5">{children}</dd>
+    </>
+  );
+}
+
+/** The status glyph's meaning in words, beside the glyph in the tooltip. */
+function StatusLabel({ thread }: { thread: PluginSidebarThread }) {
+  const { hasUnsubmittedDraft } = useSidebarThreadDraft(thread.id);
+  return <>{STATUS_LABELS[statusGlyph(thread, hasUnsubmittedDraft)]}</>;
+}
+
+/**
+ * bb's own Archive action for the thread, in the row's hover overlay. Running bb's action keeps its behavior: the
  * confirmation when the thread has children, and the Undo toast.
  */
 function ArchiveButton({ thread }: { thread: PluginSidebarThread }) {
-  const [entry] = experimental_useThreadActions(
-    {
-      ...thread,
-      environment: thread.environment?.id
-        ? { id: thread.environment.id, path: thread.environment.path }
-        : null,
-    },
-    { keys: ["bb--core/archive"] },
-  );
+  const [entry] = experimental_useThreadActions(actionTarget(thread), {
+    keys: ["bb--core/archive"],
+  });
   if (!entry) return null;
   const { action } = entry;
   return (
@@ -539,14 +766,22 @@ function ArchiveButton({ thread }: { thread: PluginSidebarThread }) {
       aria-label={`${action.label} ${thread.displayTitle}`}
       title={action.label}
       onClick={() => void action.run()}
-      className="invisible ml-1 flex size-6 shrink-0 items-center justify-center rounded text-muted-foreground hover:bg-background hover:text-foreground focus-visible:visible group-hover:visible"
+      className="flex size-6 shrink-0 items-center justify-center rounded text-muted-foreground hover:bg-background hover:text-foreground"
     >
       <Icon name={action.icon ?? "Archive"} className="size-3.5" />
     </button>
   );
 }
 
-function AgentTree({ threadId }: { threadId: string }) {
+/**
+ * The sidebar's thread list: bb renders it in the sidebar's scroll area, with
+ * New thread, the navigation and the footer still its own.
+ */
+function ThreadList({
+  activeThreadId,
+  isCompactViewport: compact,
+  onNavigate,
+}: PluginThreadListProps) {
   const { status, threads, projects } = experimental_useSidebarThreads();
   const { providers } = experimental_useProviders();
   const providerById = useMemo(
@@ -620,12 +855,15 @@ function AgentTree({ threadId }: { threadId: string }) {
               ? {
                   expanded: sessionExpanded,
                   onToggle: () => toggle(sessionKey),
+                  count: session.subagents.length,
                 }
               : null
           }
           depth={0}
-          isActive={session.thread.id === threadId}
+          isActive={session.thread.id === activeThreadId}
           now={now}
+          compact={compact}
+          onNavigate={onNavigate}
           stash={{
             stashed,
             canStash: isInactive(session),
@@ -638,15 +876,18 @@ function AgentTree({ threadId }: { threadId: string }) {
         {session.subagents.length > 0 && sessionExpanded ? (
           <ul className="group/branch relative">
             {/* Zed-style indent guide: one vertical rule under the
-                session's status glyph (row pl-2 + half of size-4
-                = 16px), brighter on hover and while the open
-                thread is in this session. */}
+                session's status glyph (row pl-1 + half of size-4
+                = 12px), drawn on the whole pixel 11–12px so it stays
+                crisp on 1x screens and its right edge sits exactly 20px
+                from the subagent glyph's centre, like the icon.
+                Brighter on hover and while the open thread is in this
+                session. */}
             <span
               aria-hidden
               className={cn(
-                "pointer-events-none absolute inset-y-0 left-[15.5px] w-px",
+                "pointer-events-none absolute inset-y-0 left-[11px] w-px",
                 [session, ...session.subagents].some(
-                  (item) => item.thread.id === threadId,
+                  (item) => item.thread.id === activeThreadId,
                 )
                   ? "bg-muted-foreground/60"
                   : "bg-border group-hover/branch:bg-muted-foreground/40",
@@ -661,8 +902,10 @@ function AgentTree({ threadId }: { threadId: string }) {
                   context={contextOf(sub.thread)}
                   expander={null}
                   depth={1}
-                  isActive={sub.thread.id === threadId}
+                  isActive={sub.thread.id === activeThreadId}
                   now={now}
+                  compact={compact}
+                  onNavigate={onNavigate}
                   stash={null}
                 />
               </li>
@@ -674,87 +917,89 @@ function AgentTree({ threadId }: { threadId: string }) {
   };
 
   return (
-    <nav aria-label="Agents" className="h-full overflow-y-auto p-2">
-      {tree.map((group) => {
-        const projectKey = `project:${group.project.id}`;
-        const projectExpanded = !collapsed.has(projectKey);
-        // Unlike other nodes, the Stashed row starts closed: its key in the
-        // toggled set means open.
-        const stashKey = `stash:${group.project.id}`;
-        const stashOpen = collapsed.has(stashKey);
-        const undo = group.stashed.find(
-          (session) => session.thread.id === undoable,
-        );
-        const projectName =
-          group.project.name +
-          (group.machines.length > 0 ? ` [${group.machines.join(", ")}]` : "");
-        return (
-          <section key={group.project.id} className="mb-3">
-            <h2 className="pb-1 text-xs font-medium text-muted-foreground">
-              <button
-                type="button"
-                aria-expanded={projectExpanded}
-                onClick={() => toggle(projectKey)}
-                className="w-full truncate rounded px-2 text-left hover:text-foreground"
-              >
-                {projectName}
-              </button>
-            </h2>
-            {projectExpanded ? (
-              <ul>
-                {group.sessions.map((session) => renderSession(session, false))}
-                {group.stashed.length > 0 ? (
-                  <li>
-                    <div className="flex items-center rounded-md pr-1 text-xs text-muted-foreground hover:bg-accent">
-                      <button
-                        type="button"
-                        aria-expanded={stashOpen}
-                        onClick={() => toggle(stashKey)}
-                        className="flex h-7 min-w-0 flex-1 items-center gap-2 pl-2 text-left hover:text-foreground"
-                      >
-                        <Icon name="Layers" className="size-4 shrink-0" />
-                        <span>Stashed</span>
-                        <span className="rounded-full bg-muted px-1.5 leading-4 tabular-nums">
-                          {group.stashed.length}
-                        </span>
-                      </button>
-                      {undo ? (
+    // Hovering a row waits 500ms for its card; once one shows, the next
+    // row's opens at once (Radix's skip delay).
+    <TooltipProvider delayDuration={500}>
+      <nav aria-label="Agents" className="h-full overflow-y-auto p-2">
+        {tree.map((group) => {
+          const projectKey = `project:${group.project.id}`;
+          const projectExpanded = !collapsed.has(projectKey);
+          // Unlike other nodes, the Stashed row starts closed: its key in the
+          // toggled set means open.
+          const stashKey = `stash:${group.project.id}`;
+          const stashOpen = collapsed.has(stashKey);
+          const undo = group.stashed.find(
+            (session) => session.thread.id === undoable,
+          );
+          const projectName =
+            group.project.name +
+            (group.machines.length > 0 ? ` [${group.machines.join(", ")}]` : "");
+          return (
+            <section key={group.project.id} className="mb-3">
+              <h2 className="pb-1 text-xs font-medium text-muted-foreground">
+                <button
+                  type="button"
+                  aria-expanded={projectExpanded}
+                  onClick={() => toggle(projectKey)}
+                  className="w-full truncate rounded px-1 text-left hover:text-foreground"
+                >
+                  {projectName}
+                </button>
+              </h2>
+              {projectExpanded ? (
+                <ul>
+                  {group.sessions.map((session) => renderSession(session, false))}
+                  {group.stashed.length > 0 ? (
+                    <li>
+                      <div className="flex items-center rounded-md pr-1 text-xs text-muted-foreground hover:bg-accent">
                         <button
                           type="button"
-                          aria-label={`Undo stash of ${undo.thread.displayTitle}`}
-                          onClick={() => unstash(undo.thread.id)}
-                          className="rounded px-1.5 leading-6 text-foreground hover:bg-background"
+                          aria-expanded={stashOpen}
+                          onClick={() => toggle(stashKey)}
+                          className="flex h-7 min-w-0 flex-1 items-center gap-2 pl-1 text-left hover:text-foreground"
                         >
-                          Undo
+                          <Icon name="Layers" className="size-4 shrink-0" />
+                          <span>Stashed</span>
+                          <span className="rounded-full bg-muted px-1.5 leading-4 tabular-nums">
+                            {group.stashed.length}
+                          </span>
                         </button>
+                        {undo ? (
+                          <button
+                            type="button"
+                            aria-label={`Undo stash of ${undo.thread.displayTitle}`}
+                            onClick={() => unstash(undo.thread.id)}
+                            className="rounded px-1.5 leading-6 text-foreground hover:bg-background"
+                          >
+                            Undo
+                          </button>
+                        ) : null}
+                      </div>
+                      {stashOpen ? (
+                        <ul className="opacity-60 hover:opacity-100">
+                          {group.stashed.map((session) =>
+                            renderSession(session, true),
+                          )}
+                        </ul>
                       ) : null}
-                    </div>
-                    {stashOpen ? (
-                      <ul className="opacity-60 hover:opacity-100">
-                        {group.stashed.map((session) =>
-                          renderSession(session, true),
-                        )}
-                      </ul>
-                    ) : null}
-                  </li>
-                ) : null}
-              </ul>
-            ) : null}
-          </section>
-        );
-      })}
-    </nav>
+                    </li>
+                  ) : null}
+                </ul>
+              ) : null}
+            </section>
+          );
+        })}
+      </nav>
+    </TooltipProvider>
   );
 }
 
 export default definePluginApp((app) => {
-  app.slots.experimental_tab({
-    context: { kind: "thread" },
-    availability: "fixed",
-    id: "agent-tree",
-    title: "Agents",
-    icon: "Bot",
-    layout: "flush",
-    component: AgentTree,
+  app.slots.experimental_threadList({
+    id: "tree",
+    title: "sys0 agent tree",
+    description:
+      "Projects, sessions by activity with their subagents, stash.",
+    component: ThreadList,
   });
 });

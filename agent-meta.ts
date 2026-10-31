@@ -1,8 +1,9 @@
-// The muted line under each agent: model, effort, fast mode, provider API.
-// Pure so it runs under `node --test`; app.tsx feeds it the thread's resolved
-// execution options and the provider's model catalog entry.
+// What a row's tooltip says about its agent: model, effort, fast mode,
+// provider API, context fill. Pure so it runs under `node --test`; app.tsx
+// feeds it the thread's resolved execution options, the provider's model
+// catalog entry and the thread's context usage.
 
-/** The fields of `sdk.threads.defaultExecutionOptions` the line reads. */
+/** The fields of `sdk.threads.defaultExecutionOptions` the description reads. */
 export interface AgentExecution {
   model: string;
   reasoningLevel: string;
@@ -10,7 +11,7 @@ export interface AgentExecution {
   serviceTier: string;
 }
 
-/** The fields of a provider model catalog entry the line reads. */
+/** The fields of a provider model catalog entry the description reads. */
 export interface AgentModel {
   displayName: string;
   /**
@@ -20,92 +21,42 @@ export interface AgentModel {
   routeProviderId?: string;
 }
 
-/** What the muted text beside the time shows, plus its full-name tooltip. */
+/** The agent's tooltip fields. */
 export interface AgentDescription {
-  /** Short model name with its effort: "Sol 6.1 (xhigh)". */
-  label: string;
-  /** Fast service tier; drawn as an icon, not text. */
+  /** The catalog's model name, else the raw model id: what bb knows. */
+  model: string;
+  /** Null when the thread has no effort level. */
+  effort: string | null;
+  /** The "fast" service tier. */
   fast: boolean;
   /** The provider API a multi-route provider sends the model to. */
   route: string | null;
-  /** Full names for the tooltip, one labelled line each: "Model: GPT-6.1 Sol\nEffort: xhigh". */
-  title: string;
 }
 
 /**
- * A model no catalog lists (retired, or the catalog has not loaded) is named
- * from its routed id when it has one, else shown as its raw id; the default
- * tier is left out.
+ * A model no catalog lists (retired, or the catalog has not loaded) keeps its
+ * raw id, with the route read from it when it is routed.
  */
 export function describeAgent(
   execution: AgentExecution,
   model: AgentModel | undefined,
 ): AgentDescription {
-  const shown = model ?? modelFromRoutedId(execution.model);
-  const name = shown ? abbreviateModel(shown.displayName) : execution.model;
-  const effort = execution.reasoningLevel;
-  const fast = execution.serviceTier === "fast";
-  const route = shown?.routeProviderId ?? null;
   return {
-    label: effort ? `${name} (${abbreviateEffort(effort)})` : name,
-    fast,
-    route,
-    // The tooltip names what bb knows: the catalog's name, else the raw id.
-    title: [
-      `Model: ${model?.displayName ?? execution.model}`,
-      effort ? `Effort: ${effort}` : "",
-      fast ? "Fast mode" : "",
-      route ? `API: ${route}` : "",
-    ]
-      .filter((line) => line !== "")
-      .join("\n"),
+    model: model?.displayName ?? execution.model,
+    effort: execution.reasoningLevel || null,
+    fast: execution.serviceTier === "fast",
+    route: model?.routeProviderId ?? routeOf(execution.model),
   };
 }
 
 /**
- * A name and route read from a routed model id ("openai-codex/gpt-6.1-sol"),
- * for a model no catalog lists: Pi's ids are `<route>/<model>`, and every
- * catalog entry's id starts with its `routeProviderId`. Undefined for an
- * unrouted id.
+ * The route of a routed model id ("openai-codex/gpt-6.1-sol"): Pi's ids are
+ * `<route>/<model>`, and every catalog entry's id starts with its
+ * `routeProviderId`. Null for an unrouted id.
  */
-function modelFromRoutedId(id: string): AgentModel | undefined {
+function routeOf(id: string): string | null {
   const slash = id.indexOf("/");
-  if (slash < 0) return undefined;
-  const name = id.slice(id.lastIndexOf("/") + 1);
-  return {
-    displayName: name.replace(
-      /(^|-)([a-z])/g,
-      (_, sep: string, c: string) => sep + c.toUpperCase(),
-    ),
-    routeProviderId: id.slice(0, slash),
-  };
-}
-
-// Vendor words the provider icon beside the line already shows.
-const VENDOR_WORDS = new Set(["claude", "gpt", "openai", "anthropic"]);
-
-// Long family names with a short form people already use.
-const NAME_ABBREVIATIONS: Record<string, string> = { DeepSeek: "DS" };
-
-/**
- * Drops the vendor word and puts the model's name before its version:
- * "GPT-6.1-Sol" → "Sol 6.1", "DeepSeek V4.1 Flash" → "DS V4.1 Flash".
- * Names that already lead with their name ("Opus 5.5") are unchanged.
- */
-export function abbreviateModel(displayName: string): string {
-  const all = displayName.split(/[\s-]+/).filter((word) => word !== "");
-  const named = all.filter((word) => !VENDOR_WORDS.has(word.toLowerCase()));
-  // Keep the vendor when it is the only name ("GPT 5.5").
-  const words = (named.some((word) => !/^\d/.test(word)) ? named : all).map(
-    (word) => NAME_ABBREVIATIONS[word] ?? word,
-  );
-  const version = words.findIndex((word) => /^\d/.test(word));
-  return (version === 0 ? [...words.slice(1), words[0]!] : words).join(" ");
-}
-
-/** "medium" → "med"; every other level is already short enough. */
-export function abbreviateEffort(level: string): string {
-  return level === "medium" ? "med" : level;
+  return slash < 0 ? null : id.slice(0, slash);
 }
 
 /** The fields of a thread's context usage the fill reads. */
@@ -119,7 +70,15 @@ export interface AgentContextUsage {
 export interface ContextDescription {
   /** Used share of the model's window, clamped to 0..1. */
   fill: number;
-  title: string;
+  /**
+   * Past half the window the fill is drawn on the row, where it warns of
+   * auto-compaction; below that only the tooltip names it.
+   */
+  onRow: boolean;
+  /** "71%", or "about 71%" when bb counted the tokens itself. */
+  percent: string;
+  /** "142k of 200k tokens". */
+  tokens: string;
 }
 
 /** Null when the window is unknown (reported as 0), so no fill can be drawn. */
@@ -128,10 +87,11 @@ export function describeContext(
 ): ContextDescription | null {
   if (usage.modelContextWindow <= 0) return null;
   const fill = Math.min(1, usage.usedTokens / usage.modelContextWindow);
-  const percent = `${usage.estimated ? "about " : ""}${Math.round(fill * 100)}%`;
   return {
     fill,
-    title: `Context: ${percent} (${formatTokens(usage.usedTokens)} of ${formatTokens(usage.modelContextWindow)} tokens)`,
+    onRow: fill > 0.5,
+    percent: `${usage.estimated ? "about " : ""}${Math.round(fill * 100)}%`,
+    tokens: `${formatTokens(usage.usedTokens)} of ${formatTokens(usage.modelContextWindow)} tokens`,
   };
 }
 

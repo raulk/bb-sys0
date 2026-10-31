@@ -28,6 +28,8 @@
     "tree.test.ts",
     "agent-meta.ts",
     "agent-meta.test.ts",
+    "row.ts",
+    "row.test.ts",
     "components",
     "lib"
   ]

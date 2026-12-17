@@ -69,7 +69,6 @@ test("describes context fill as a fraction of the model's window", () => {
     }),
     {
       fill: 0.7115,
-      onRow: true,
       percent: "71%",
       tokens: "142k of 200k tokens",
     },
@@ -82,31 +81,12 @@ test("describes context fill as a fraction of the model's window", () => {
     }),
     {
       fill: 1,
-      onRow: true,
       percent: "about 100%",
       tokens: "1.2M of 1M tokens",
     },
   );
 });
 
-test("keeps context at or under half the window off the row", () => {
-  assert.equal(
-    describeContext({
-      usedTokens: 100_000,
-      modelContextWindow: 200_000,
-      estimated: false,
-    })?.onRow,
-    false,
-  );
-  assert.equal(
-    describeContext({
-      usedTokens: 100_001,
-      modelContextWindow: 200_000,
-      estimated: false,
-    })?.onRow,
-    true,
-  );
-});
 
 test("has no context fill without a known window", () => {
   assert.equal(

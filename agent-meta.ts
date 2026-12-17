@@ -70,11 +70,6 @@ export interface AgentContextUsage {
 export interface ContextDescription {
   /** Used share of the model's window, clamped to 0..1. */
   fill: number;
-  /**
-   * Past half the window the fill is drawn on the row, where it warns of
-   * auto-compaction; below that only the tooltip names it.
-   */
-  onRow: boolean;
   /** "71%", or "about 71%" when bb counted the tokens itself. */
   percent: string;
   /** "142k of 200k tokens". */
@@ -89,7 +84,6 @@ export function describeContext(
   const fill = Math.min(1, usage.usedTokens / usage.modelContextWindow);
   return {
     fill,
-    onRow: fill > 0.5,
     percent: `${usage.estimated ? "about " : ""}${Math.round(fill * 100)}%`,
     tokens: `${formatTokens(usage.usedTokens)} of ${formatTokens(usage.modelContextWindow)} tokens`,
   };

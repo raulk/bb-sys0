@@ -8,7 +8,7 @@
   },
   "bb": {
     "name": "sys0",
-    "description": "An integrated agent workspace for bb. First part: an agent tree in the thread side panel.",
+    "description": "An integrated agent workspace for bb. First part: an agent tree as the sidebar thread list.",
     "branding": {
       "icon": "Bot"
     },
@@ -16,7 +16,9 @@
     "app": "./app.tsx"
   },
   "dependencies": {
-    "loading-dev": "^0.3.6"
+    "loading-dev": "^0.3.8",
+    "motion": "^14.11.1",
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@get-bb/plugin-sdk": "0.6.79",
@@ -46,7 +48,7 @@
     "vaul": "^1.1.2"
   },
   "scripts": {
-    "test": "node --test tree.test.ts agent-meta.test.ts row.test.ts stash.test.ts",
+    "test": "node --test tree.test.ts agent-meta.test.ts row.test.ts trace.test.ts layout.test.ts",
     "typecheck": "tsc"
   }
 }
